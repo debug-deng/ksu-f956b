@@ -138,6 +138,10 @@ jobs:
           sed -i 's/^CONFIG_LOCALVERSION_AUTO=y$/# CONFIG_LOCALVERSION_AUTO is not set/' /tmp/work/f956b.config
           sed -i "s|^CONFIG_LOCALVERSION=\"\"\$|CONFIG_LOCALVERSION=\"${LOCALVERSION}\"|" /tmp/work/f956b.config
           grep -E '^CONFIG_LOCALVERSION' /tmp/work/f956b.config
+          # scripts/setlocalversion appends '+' unless the make environment
+          # carries LOCALVERSION (it exits early when the variable is set).
+          # Export it so the module vermagic has no trailing '+'.
+          echo "LOCALVERSION=${LOCALVERSION}" >> "$GITHUB_ENV"
           # No BTF in our extracted vmlinux.elf; module BTF is optional at
           # load time, so skip it instead of failing modfinal.
           sed -i 's/^CONFIG_DEBUG_INFO_BTF=y$/# CONFIG_DEBUG_INFO_BTF is not set/' /tmp/work/f956b.config
@@ -215,7 +219,7 @@ jobs:
           [[ -n "$EXPECTED" ]] || EXPECTED="6.1.162-android14-11-34343818-abF956BXXS4EZK4"
           echo "vermagic=$VERMAGIC"
           echo "expected=$EXPECTED"
-          [[ "$VERMAGIC" == "$EXPECTED"* ]] || {
+          [[ "${VERMAGIC%% *}" == "$EXPECTED" ]] || {
             echo "::error::vermagic mismatch"; exit 1;
           }
           # The no-patch-text build must contain the disabled-patch_text
