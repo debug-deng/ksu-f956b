@@ -138,10 +138,11 @@ jobs:
           sed -i 's/^CONFIG_LOCALVERSION_AUTO=y$/# CONFIG_LOCALVERSION_AUTO is not set/' /tmp/work/f956b.config
           sed -i "s|^CONFIG_LOCALVERSION=\"\"\$|CONFIG_LOCALVERSION=\"${LOCALVERSION}\"|" /tmp/work/f956b.config
           grep -E '^CONFIG_LOCALVERSION' /tmp/work/f956b.config
-          # scripts/setlocalversion appends '+' unless the make environment
-          # carries LOCALVERSION (it exits early when the variable is set).
-          # Export it so the module vermagic has no trailing '+'.
-          echo "LOCALVERSION=${LOCALVERSION}" >> "$GITHUB_ENV"
+          # scripts/setlocalversion appends '+' unless the environment
+          # defines LOCALVERSION (even empty).  The suffix itself comes from
+          # CONFIG_LOCALVERSION above, so export it EMPTY: that suppresses
+          # '+' without duplicating the suffix.
+          echo "LOCALVERSION=" >> "$GITHUB_ENV"
           # No BTF in our extracted vmlinux.elf; module BTF is optional at
           # load time, so skip it instead of failing modfinal.
           sed -i 's/^CONFIG_DEBUG_INFO_BTF=y$/# CONFIG_DEBUG_INFO_BTF is not set/' /tmp/work/f956b.config
