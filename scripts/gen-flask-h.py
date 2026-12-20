@@ -1,59 +1,61 @@
 #!/usr/bin/env python3
-"""Generate minimal flask.h / av_permissions.h stubs from the samsung
-kernel's classmap.h and initial_sid_to_string.h.
+"""Generate flask.h / av_permissions.h from the target kernel's classmap.h.
 
-The in-tree genheaders.c can't be built on the CI host (kernel types
-clash with <sys/types.h>).  These stubs only need to satisfy the include
-chain for the KSU module build — the real SECCLASS/SECURITY__/PROCESS__
-values live in the kernel's own flask.h and are looked up at runtime.
+The in-tree genheaders.c can't be built on the CI host (kernel types clash
+with <sys/types.h>).  This script parses security/selinux/include/classmap.h
+(including COMMON_* macro expansion) and writes the same class ids and
+permission bit masks that genheaders would emit, so the constants used by
+KernelSU's selinux_hide code match the running kernel exactly.
 """
 
 import os
 import re
 import sys
 
-# SELinux permission bits used by KSU's selinux_hide.c and avc calls.
-# Values match the standard SELinux flask.h numbering; they only matter
-# at compile time for this stub.
-SECURITY_PERMS = [
-    ("COMMON_AUDIT_WRITE",     0x00000001),
-    ("COMMON_AUDIT_CONTROL",   0x00000002),
-    ("COMMON_CAP_AUDIT_WRITE", 0x00000004),
-    ("CHECK_CONTEXT",          0x00000008),
-    ("COMPUTE_AV",             0x00000010),
-    ("COMPUTE_MEMBER",         0x00000020),
-    ("COMPUTE_RELABEL",        0x00000040),
-    ("COMPUTE_USER",           0x00000080),
-    ("COMMON_DAC_AUDIT_WRITE",  0x00000100),
-    ("COMMON_DAC_READ_SEARCH",  0x00000200),
-    ("COMMON_DAC_OVERRIDE",    0x00000400),
-    ("LOAD_POLICY",            0x00000800),
-    ("COMPUTE_BOOT_CONTEXT",   0x00001000),
-    ("SETFSCONT",              0x00002000),
-    ("SETSCREATE_AS",          0x00004000),
-    ("SETSCREATE_CON",         0x00008000),
-    ("COMMON_PVR_AUDIT_WRITE", 0x00010000),
-]
 
-PROCESS_PERMS = [
-    ("FORK",       0x00000001),
-    ("TRANSITION", 0x00000002),
-    ("SIGCHLD",    0x00000004),
-    ("SIGINH",     0x00000008),
-    ("SIGKILL",    0x00000010),
-    ("SIGPTRACE",  0x00000020),
-    ("SIGNAL",     0x00000040),
-    ("PTRACE",     0x00000080),
-    ("GETSCHEDULE", 0x00000100),
-    ("SETSCHEDULE", 0x00000200),
-    ("GETPGID",    0x00000400),
-    ("SETPGID",    0x00000800),
-    ("GETSESSION", 0x00001000),
-    ("SETSESSION", 0x00002000),
-    ("GETPGROUP",  0x00004000),
-    ("SETPGROUP",  0x00008000),
-    ("SETCURRENT", 0x00010000),
-]
+def load_defines(text):
+    # Join backslash-continued lines.
+    text = text.replace("\\\n", " ")
+    defines = {}
+    for line in text.splitlines():
+        m = re.match(r"\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.*)", line)
+        if not m:
+            continue
+        name, rhs = m.group(1), m.group(2).strip()
+        if '"' in rhs or re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", rhs):
+            defines[name] = rhs
+    return defines
+
+
+def expand_tokens(body, defines, seen=None):
+    """Expand a comma-separated list of "literals" and macro names."""
+    if seen is None:
+        seen = set()
+    perms = []
+    for raw in body.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if tok.startswith('"') and tok.endswith('"'):
+            perms.append(tok[1:-1])
+        elif tok in defines and tok not in seen:
+            perms.extend(expand_tokens(defines[tok], defines, seen | {tok}))
+        else:
+            # Unknown token (e.g. NULL or a macro from an unparsed header).
+            continue
+    return perms
+
+
+def parse_classes(text):
+    start = text.find("secclass_map")
+    if start < 0:
+        raise SystemExit("secclass_map not found in classmap.h")
+    body = text[text.find("{", start):]
+    classes = []
+    for m in re.finditer(r'\{\s*"([^"]+)"\s*,\s*\{([^{}]*)\}\s*\}', body):
+        name, perms_body = m.group(1), m.group(2)
+        classes.append((name, perms_body))
+    return classes
 
 
 def main():
@@ -65,59 +67,56 @@ def main():
     inc = os.path.join(sec, "include")
     os.makedirs(inc, exist_ok=True)
 
-    # classmap.h entries look like:
-    #     { "security",
-    #     { "process",
-    #     { "file",
-    # Common permission blocks are also quoted lines ("common_file", ...)
-    # inside #define COMMON_* macros — skip names starting with "common_".
-    class_re = re.compile(r'\s*\{\s*"([^"]+)",\s*$')
+    with open(os.path.join(inc, "classmap.h"), encoding="utf-8", errors="replace") as f:
+        classmap = f.read()
 
-    classes = []
-    with open(os.path.join(sec, "include", "classmap.h")) as f:
-        for line in f:
-            m = class_re.match(line)
-            if m and not m.group(1).startswith("common_"):
-                classes.append(m.group(1))
+    defines = load_defines(classmap)
+    raw_classes = parse_classes(classmap)
 
-    # initial_sid_to_string.h entries are plain quoted strings ("kernel",)
-    # without the leading brace used in classmap.h.
-    sid_re = re.compile(r'\s*"([^"]+)",\s*$')
+    # Initial SIDs
     init_sids = []
-    with open(os.path.join(sec, "include", "initial_sid_to_string.h")) as f:
+    with open(os.path.join(inc, "initial_sid_to_string.h"), encoding="utf-8", errors="replace") as f:
+        sid_re = re.compile(r'\s*"([^"]+)",\s*$')
         for line in f:
             m = sid_re.match(line)
             if m:
                 init_sids.append(m.group(1))
 
-    print(f"parsed {len(classes)} classes, {len(init_sids)} initial sids")
+    classes = []
+    for name, perms_body in raw_classes:
+        perms = expand_tokens(perms_body, defines)
+        classes.append((name, perms))
 
     flask = os.path.join(inc, "flask.h")
-    with open(flask, "w") as f:
+    with open(flask, "w", encoding="utf-8", newline="\n") as f:
         f.write("/* SPDX-License-Identifier: GPL-2.0 */\n")
-        f.write("/* Auto-generated stub for the KSU build; real values\n")
-        f.write(" * come from the kernel's own flask.h at runtime. */\n")
+        f.write("/* Generated from classmap.h for the KernelSU build. */\n")
         f.write("#ifndef _SEPOL_FLASK_H_\n#define _SEPOL_FLASK_H_\n\n")
-        f.write("/* Initial SIDs */\nenum {\n")
-        for i, s in enumerate(init_sids):
-            f.write(f"    SECINITSID_{s.upper()} = {i + 1},\n")
-        f.write(f"    SECINITSID_NUM = {len(init_sids) + 1},\n")
-        f.write(f"    SECINITSID_MAX = {len(init_sids) + 1}\n}};\n\n")
+        f.write("/* Initial SIDs */\n")
+        f.write("static const char *const initial_sid_to_string[] = {\n")
+        f.write("    NULL,\n")
+        for s in init_sids:
+            f.write(f'    "{s}",\n')
+        f.write("    NULL,\n};\n\n")
         f.write("/* Security classes */\n")
-        for i, c in enumerate(classes):
-            f.write(f"#define SECCLASS_{c.upper()}  {i + 1}\n")
-        f.write("\n/* Security class permissions (compile-time stub) */\n")
-        for name, bit in SECURITY_PERMS:
-            f.write(f"#define SECURITY__{name}  0x{bit:08x}UL\n")
-        f.write("\n/* Process class permissions (compile-time stub) */\n")
-        for name, bit in PROCESS_PERMS:
-            f.write(f"#define PROCESS__{name}  0x{bit:08x}UL\n")
+        for i, (name, _) in enumerate(classes):
+            cname = re.sub(r"[^A-Za-z0-9]", "_", name).upper()
+            f.write(f"#define SECCLASS_{cname}  {i + 1}\n")
+        f.write("\n/* Security class permissions */\n")
+        for name, perms in classes:
+            cname = re.sub(r"[^A-Za-z0-9]", "_", name).upper()
+            if len(perms) > 64:
+                raise SystemExit(f"class {name} has {len(perms)} permissions (>64)")
+            for bit, perm in enumerate(perms):
+                pname = re.sub(r"[^A-Za-z0-9]", "_", perm).upper()
+                f.write(f"#define {cname}__{pname}  0x{1 << bit:08x}UL\n")
         f.write("\n#endif /* _SEPOL_FLASK_H_ */\n")
 
-    print(f"wrote {flask} ({os.path.getsize(flask)} bytes)")
+    print(f"wrote {flask} ({os.path.getsize(flask)} bytes, {len(classes)} classes)")
 
+    # Kept for compatibility with headers that include av_permissions.h.
     av_perms = os.path.join(inc, "av_permissions.h")
-    with open(av_perms, "w") as f:
+    with open(av_perms, "w", encoding="utf-8", newline="\n") as f:
         f.write("/* SPDX-License-Identifier: GPL-2.0 */\n")
         f.write("/* Auto-generated stub; real values live in the kernel. */\n")
         f.write("#ifndef _SELINUX_AV_PERMISSIONS_H_\n")
