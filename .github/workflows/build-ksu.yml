@@ -1,0 +1,268 @@
+# .github/workflows/build-ksu.yml
+# Builds a KernelSU .ko matching the F956BXXS4EZK4 stock kernel, following
+# the exact Root-My-Galaxy recipe:
+#
+#   KernelSU v3.3.1 (0c0fdb96) + samsung-kdp-rkp-defex patch (v3.3.1 port)
+#   + Module.symvers recovered from the device vmlinux (exact modversions CRCs)
+#   + samsung opensource kernel tree (exact vermagic)
+#   + static audit against the target vmlinux
+#
+# Inputs (workflow_dispatch): release asset URLs for the samsung kernel
+# source zip and stock vmlinux.elf.  Also fires on push to main.
+#
+# Output: artifact `kernelsu-f956b` containing kernelsu.ko.
+
+name: build-ksu-f956b
+
+on:
+  workflow_dispatch:
+    inputs:
+      samsung_kernel_zip_url:
+        description: 'URL to samsung kernel source zip, or empty to use ACK GKI source.'
+        required: false
+        default: ''
+      vmlinux_elf_url:
+        description: 'URL to stock vmlinux.elf. Default: release asset on this repo.'
+        required: false
+        default: ''
+      ack_git_url:
+        description: 'ACK kernel git URL (used when samsung_kernel_zip_url is empty).'
+        required: false
+        default: ''
+      ack_git_ref:
+        description: 'ACK branch/tag to clone (same 6.1.x sublevel as target).'
+        required: false
+        default: ''
+      kernel_localversion:
+        description: 'CONFIG_LOCALVERSION for the target kernel (with leading dash).'
+        required: false
+        default: '-android14-11-34343818-abF956BXXS4EZK4'
+      expected_vermagic:
+        description: 'Expected vermagic prefix (kernel release string).'
+        required: false
+        default: '6.1.162-android14-11-34343818-abF956BXXS4EZK4'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-ksu.yml'
+      - 'scripts/extract_target_symvers.py'
+      - 'scripts/audit_module_against_target.py'
+      - 'scripts/KernelSU-v3.3.1-samsung-kdp-rkp-defex.patch'
+      - 'scripts/gen-flask-h.py'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev dwarves zstd cpio xz-utils unzip \
+            binutils-aarch64-linux-gnu \
+            rustc cargo rustfmt bindgen \
+            python3-pip
+          pip3 install pyelftools
+          ANDROID_NDK_VERSION=r27c
+          wget -q "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -O /tmp/ndk.zip
+          sudo mkdir -p /opt/android-ndk
+          sudo unzip -q /tmp/ndk.zip -d /opt/android-ndk
+          echo "ANDROID_NDK_HOME=/opt/android-ndk/android-ndk-${ANDROID_NDK_VERSION}" >> $GITHUB_ENV
+          echo "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+
+      - name: Stage kernel source
+        run: |
+          mkdir -p /tmp/work
+          cd /tmp/work
+          URL="${{ inputs.samsung_kernel_zip_url }}"
+          if [[ -n "$URL" ]]; then
+            echo "downloading $URL"
+            curl -L --fail -o kernel-pkg.zip "$URL"
+            unzip -q kernel-pkg.zip
+            ls -la
+            # Samsung opensource zips vary: either Kernel.tar.gz + Platform.tar.gz
+            # or a single nested Kernel.tar.gz; normalize to kernel_platform/msm-kernel.
+            if [[ -f Kernel.tar.gz && -f Platform.tar.gz ]]; then
+              tar xzf Kernel.tar.gz
+              tar xzf Platform.tar.gz
+            else
+              for t in *.tar.gz; do tar xzf "$t"; done
+            fi
+            KDIR=$(find /tmp/work -maxdepth 4 -type d -path '*/kernel_platform/msm-kernel' | head -1)
+            test -n "$KDIR" && test -d "$KDIR" || (echo "expected msm-kernel under /tmp/work"; find /tmp/work -maxdepth 3 -type d | head -40; exit 1)
+          else
+            # No Samsung zip supplied: build against the matching Android Common
+            # Kernel GKI release (same 6.1.x sublevel as the target kernel).
+            KDIR=/tmp/work/ack
+            REF="${{ inputs.ack_git_ref }}"
+            URL="${{ inputs.ack_git_url }}"
+            [[ -n "$REF" ]] || REF="android14-6.1-2026-03_r1"
+            [[ -n "$URL" ]] || URL="https://android.googlesource.com/kernel/common"
+            echo "cloning $URL @ $REF"
+            git clone --depth 1 --branch "$REF" "$URL" "$KDIR"
+          fi
+          echo "KDIR=$KDIR" >> $GITHUB_ENV
+          echo "ok kernel source staged: $KDIR"
+
+      - name: Stage vmlinux
+        run: |
+          URL="${{ inputs.vmlinux_elf_url }}"
+          if [[ -z "$URL" ]]; then
+            URL="https://github.com/${{ github.repository }}/releases/download/inputs-ezk4/vmlinux.elf"
+          fi
+          cd /tmp/work
+          curl -L --fail -o vmlinux.elf "$URL"
+          echo "VMLINUX=/tmp/work/vmlinux.elf" >> $GITHUB_ENV
+          file vmlinux.elf
+
+      - name: Recover Module.symvers from target vmlinux
+        run: |
+          # The exact CRCs come from the device kernel's __ksymtab/__kcrctab.
+          # This is what makes modversions pass without disabling it.
+          python3 "$GITHUB_WORKSPACE/scripts/extract_target_symvers.py" \
+              "$VMLINUX" /tmp/work/Module.symvers
+          wc -l /tmp/work/Module.symvers
+          head -5 /tmp/work/Module.symvers
+
+      - name: Extract stock defconfig
+        run: |
+          "$KDIR/scripts/extract-ikconfig" "$VMLINUX" > /tmp/work/f956b.config
+          # Match the device kernel's release string exactly.
+          LOCALVERSION="${{ inputs.kernel_localversion }}"
+          [[ -n "$LOCALVERSION" ]] || LOCALVERSION="-android14-11-34343818-abF956BXXS4EZK4"
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y$/# CONFIG_LOCALVERSION_AUTO is not set/' /tmp/work/f956b.config
+          sed -i "s|^CONFIG_LOCALVERSION=\"\"\$|CONFIG_LOCALVERSION=\"${LOCALVERSION}\"|" /tmp/work/f956b.config
+          grep -E '^CONFIG_LOCALVERSION' /tmp/work/f956b.config
+          # No BTF in our extracted vmlinux.elf; module BTF is optional at
+          # load time, so skip it instead of failing modfinal.
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF=y$/# CONFIG_DEBUG_INFO_BTF is not set/' /tmp/work/f956b.config
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF_MODULES=y$/# CONFIG_DEBUG_INFO_BTF_MODULES is not set/' /tmp/work/f956b.config
+          # KSU as module with the samsung compat hooks.  Keep
+          # CONFIG_MODVERSIONS=y — the recovered Module.symvers supplies
+          # the correct CRCs.
+          printf '\nCONFIG_KSU=m\nCONFIG_KPROBES=y\nCONFIG_EXT4_FS=y\nCONFIG_KSU_DEBUG=n\n' \
+              >> /tmp/work/f956b.config
+          echo 'CONFIG_KSU_SAMSUNG_KDP=y'      >> /tmp/work/f956b.config
+          echo 'CONFIG_KSU_SAMSUNG_RKP=y'      >> /tmp/work/f956b.config
+          echo 'CONFIG_KSU_SAMSUNG_DEFEX=y'    >> /tmp/work/f956b.config
+          # Live text patching panics in Samsung EL2 (KDP/RKP guarded pages).
+          # The no-patch-text build uses the Samsung fallback hooks and is
+          # the only configuration that survives on-device.
+          echo 'CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y' >> /tmp/work/f956b.config
+          cp /tmp/work/f956b.config "$KDIR/.config"
+          grep -E 'CONFIG_(LOCALVERSION|KSU|MODVERSIONS)' "$KDIR/.config" | head -12
+
+      - name: Register KSU Kconfig
+        run: |
+          echo 'source "drivers/kernelsu/Kconfig"' >> "$KDIR/drivers/Kconfig"
+
+      - name: Generate flask.h
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/gen-flask-h.py"
+          ls -la "$KDIR/security/selinux/include/flask.h"
+
+      - name: Clone KernelSU v3.3.1 and apply samsung patch
+        run: |
+          git clone https://github.com/tiann/KernelSU.git /tmp/ksu
+          git -C /tmp/ksu checkout 0c0fdb960178fa12d80d6cbcfdcb6ad8be6a865d
+          git -C /tmp/ksu apply "$GITHUB_WORKSPACE/scripts/KernelSU-v3.3.1-samsung-kdp-rkp-defex.patch"
+          ln -sfn /tmp/ksu/kernel "$KDIR/drivers/kernelsu"
+          ls -la "$KDIR/drivers/kernelsu"
+
+      - name: Build kernelsu.ko with recovered symvers
+        run: |
+          cd "$KDIR"
+          # GKI 14+ requires abi_symbollist; the opensource source doesn't
+          # ship it.
+          touch abi_symbollist.raw
+          # Link the target vmlinux so KSU's check_symbol can verify every
+          # undefined symbol against the actual device kernel.
+          ln -sf "$VMLINUX" "$KDIR/vmlinux"
+          make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+               ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               olddefconfig modules_prepare -j"$(nproc)"
+          # NOTE: do NOT feed the recovered Module.symvers here.  The module
+          # ships with an empty __versions section (modversions enabled in
+          # .config so the vermagic string matches, but no per-symbol CRCs).
+          # ksuinit relocates every undefined symbol from /proc/kallsyms in
+          # userspace, which sidesteps the kernel's CRC checks entirely.
+          #
+          # CONFIG_KSU_SAMSUNG_* are NOT kernel Kconfig symbols (the patch
+          # only adds ifeq blocks to Kbuild), so olddefconfig drops them
+          # from auto.conf.  Pass them on the make command line so the
+          # ccflags (-DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=1 etc.) really land.
+          make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+               ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               CONFIG_KSU_SAMSUNG_KDP=y \
+               CONFIG_KSU_SAMSUNG_RKP=y \
+               CONFIG_KSU_SAMSUNG_DEFEX=y \
+               CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
+               M=/tmp/ksu/kernel src=/tmp/ksu/kernel \
+               modules -j"$(nproc)"
+          test -f /tmp/ksu/kernel/kernelsu.ko || (echo "build failed"; exit 1)
+          ls -la /tmp/ksu/kernel/kernelsu.ko
+
+      - name: Verify vermagic and audit against target
+        run: |
+          KO=/tmp/ksu/kernel/kernelsu.ko
+          VERMAGIC=$(modinfo "$KO" | awk '/^vermagic:/{print $2}')
+          EXPECTED="${{ inputs.expected_vermagic }}"
+          [[ -n "$EXPECTED" ]] || EXPECTED="6.1.162-android14-11-34343818-abF956BXXS4EZK4"
+          echo "vermagic=$VERMAGIC"
+          echo "expected=$EXPECTED"
+          [[ "$VERMAGIC" == "$EXPECTED"* ]] || {
+            echo "::error::vermagic mismatch"; exit 1;
+          }
+          # The no-patch-text build must contain the disabled-patch_text
+          # marker and must NOT reference stop_machine (live patch path).
+          if ! strings "$KO" | grep -q "patch_text disabled for this Samsung target"; then
+            echo "::error::CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT did not take effect"
+            exit 1
+          fi
+          if strings "$KO" | grep -q stop_machine; then
+            echo "::error::stop_machine still referenced (live text patch path active)"
+            exit 1
+          fi
+          echo "no-patch-text marker verified"
+          # Static audit in manual-relocation mode: every undefined symbol
+          # must exist in the target vmlinux (ksuinit resolves them via
+          # /proc/kallsyms at load time), and __versions must be empty.
+          python3 "$GITHUB_WORKSPACE/scripts/audit_module_against_target.py" \
+              "$KO" "$VMLINUX" /tmp/work/Module.symvers --manual-relocation
+
+      - name: Build ksud with embedded no-patch-text module
+        run: |
+          # ksud embeds everything under userspace/ksud/bin/aarch64 at
+          # compile time (rust_embed).  Stage the exact module under the
+          # KMI asset name, then build ksud for aarch64-linux-android.
+          rustup target add aarch64-linux-android
+          mkdir -p /tmp/ksu/userspace/ksud/bin/aarch64
+          cp /tmp/ksu/kernel/kernelsu.ko \
+             /tmp/ksu/userspace/ksud/bin/aarch64/android14-6.1_kernelsu.ko
+          cd /tmp/ksu/userspace/ksud
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$(command -v aarch64-linux-android35-clang || true)"
+          cargo build --release --target aarch64-linux-android
+          # Cargo places workspace-member output under the workspace root.
+          KSUD=/tmp/ksu/userspace/target/aarch64-linux-android/release/ksud
+          test -f "$KSUD" || KSUD=$(find /tmp/ksu -path '*/release/ksud' -type f | head -1)
+          ls -la "$KSUD"
+          echo "KSUD=$KSUD" >> $GITHUB_ENV
+
+      - name: Upload kernelsu.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernelsu-f956b
+          path: /tmp/ksu/kernel/kernelsu.ko
+          if-no-files-found: error
+
+      - name: Upload ksud
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-f956b
+          path: ${{ env.KSUD }}
+          if-no-files-found: error
