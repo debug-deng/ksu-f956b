@@ -93,6 +93,12 @@ def main():
         f.write("/* Generated from classmap.h for the KernelSU build. */\n")
         f.write("#ifndef _SEPOL_FLASK_H_\n#define _SEPOL_FLASK_H_\n\n")
         f.write("/* Initial SIDs */\n")
+        f.write("enum {\n")
+        for i, s in enumerate(init_sids):
+            sname = re.sub(r"[^A-Za-z0-9]", "_", s).upper()
+            f.write(f"    SECINITSID_{sname} = {i + 1},\n")
+        f.write(f"    SECINITSID_NUM = {len(init_sids) + 1}\n")
+        f.write("};\n\n")
         f.write("static const char *const initial_sid_to_string[] = {\n")
         f.write("    NULL,\n")
         for s in init_sids:
