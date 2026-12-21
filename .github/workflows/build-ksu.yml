@@ -48,6 +48,7 @@ on:
       - 'scripts/extract_target_symvers.py'
       - 'scripts/audit_module_against_target.py'
       - 'scripts/KernelSU-v3.3.1-samsung-kdp-rkp-defex.patch'
+      - 'scripts/0002-soft-reboot-module-effective.patch'
       - 'scripts/gen-flask-h.py'
 
 jobs:
@@ -176,6 +177,7 @@ jobs:
           git clone https://github.com/tiann/KernelSU.git /tmp/ksu
           git -C /tmp/ksu checkout 0c0fdb960178fa12d80d6cbcfdcb6ad8be6a865d
           git -C /tmp/ksu apply "$GITHUB_WORKSPACE/scripts/KernelSU-v3.3.1-samsung-kdp-rkp-defex.patch"
+          git -C /tmp/ksu apply "$GITHUB_WORKSPACE/scripts/0002-soft-reboot-module-effective.patch"
           ln -sfn /tmp/ksu/kernel "$KDIR/drivers/kernelsu"
           ls -la "$KDIR/drivers/kernelsu"
 
