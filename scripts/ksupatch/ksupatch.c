@@ -49,6 +49,8 @@ MODULE_PARM_DESC(enable_timing, "add dummy kprobes on statx/faccessat2");
 extern ssize_t my_write_context(struct file *file, char *buf, size_t size);
 extern ssize_t my_write_access(struct file *file, char *buf, size_t size);
 extern int my_setprocattr(const char *name, void *value, size_t size);
+/* Page that kernelsu's initialize_fake_status() filled with stock-like values. */
+extern struct page *fake_status;
 
 /* Same layout as struct selinux_kernel_status (Linux 6.1, arm64). */
 struct kp_selinux_status {
@@ -62,6 +64,7 @@ struct kp_selinux_status {
 };
 
 static struct page *kp_status_page;
+static struct page *kp_own_status_page;
 
 /* ---------- selinuxfs status open ---------- */
 
@@ -199,19 +202,30 @@ static int __init ksupatch_init(void)
     if (enable_selinux) {
         struct kp_selinux_status *st;
 
-        kp_status_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-        if (!kp_status_page) {
-            pr_err("ksupatch: alloc_page failed\n");
-            goto err;
+        /* Prefer kernelsu's own fake_status: initialize_fake_status() already
+         * chose the right stock-looking fields (version/enforcing/deny_unknown
+         * copied from the real page, sequence/policyload forced to the
+         * late-load stock sentinel). Fall back to a synthetic page. */
+        kp_status_page = READ_ONCE(fake_status);
+        if (kp_status_page) {
+            pr_info("ksupatch: reusing kernelsu fake_status page %px\n", kp_status_page);
+        } else {
+            kp_own_status_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+            if (!kp_own_status_page) {
+                pr_err("ksupatch: alloc_page failed\n");
+                goto err;
+            }
+            st = page_address(kp_own_status_page);
+            /* Values a stock 6.1 status page is created with when the page is
+             * allocated lazily after boot (sequence 0, policyload 0). */
+            st->version = 1;
+            st->sequence = 0;
+            st->enforcing = 1;
+            st->policyload = 0;
+            st->deny_unknown = 1;
+            kp_status_page = kp_own_status_page;
+            pr_info("ksupatch: using synthetic status page %px\n", kp_status_page);
         }
-        st = page_address(kp_status_page);
-        /* Values a stock 6.1 status page is created with when the page is
-         * allocated lazily after boot (sequence 0, policyload 0). */
-        st->version = 1;
-        st->sequence = 0;
-        st->enforcing = 1;
-        st->policyload = 0;
-        st->deny_unknown = 1;
 
         if (!reg_one(&kp_sel_open, "sel_open_handle_status")) {
             open_ok = true;
@@ -256,10 +270,11 @@ err:
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
         unregister_kprobe(&kp_faccessat2);
-    if (kp_status_page) {
-        __free_page(kp_status_page);
-        kp_status_page = NULL;
+    if (kp_own_status_page) {
+        __free_page(kp_own_status_page);
+        kp_own_status_page = NULL;
     }
+    kp_status_page = NULL;
     return -ENODEV;
 }
 
@@ -277,10 +292,11 @@ static void __exit ksupatch_exit(void)
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
         unregister_kprobe(&kp_faccessat2);
-    if (kp_status_page) {
-        __free_page(kp_status_page);
-        kp_status_page = NULL;
+    if (kp_own_status_page) {
+        __free_page(kp_own_status_page);
+        kp_own_status_page = NULL;
     }
+    kp_status_page = NULL;
     pr_info("ksupatch: unloaded\n");
 }
 
