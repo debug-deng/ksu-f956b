@@ -44,6 +44,23 @@ static bool enable_timing = true;
 module_param(enable_timing, bool, 0);
 MODULE_PARM_DESC(enable_timing, "add dummy kprobes on statx/faccessat2");
 
+static bool enable_hide = true;
+module_param(enable_hide, bool, 0);
+MODULE_PARM_DESC(enable_hide, "hide ksupatch/kernelsu from /proc/modules and /proc/kallsyms for app uids");
+
+/* Link-time addresses from the target vmlinux.elf (F956BXXS4EZK4). Runtime
+ * base is derived from &register_kprobe minus its link-time address, so this
+ * survives KASLR even if the slide changes. */
+#define LINK_register_kprobe  0xffffffc0081d4d48UL
+#define LINK_m_show           0xffffffc00817d5bcUL /* kernel/module/procfs.c */
+#define LINK_s_show           0xffffffc0081a9440UL /* kernel/kallsyms.c */
+
+#define OFF_MOD_LIST          0x8
+#define OFF_MOD_NAME          0x18
+#define OFF_SEQ_PRIVATE       0x80   /* struct seq_file::private */
+#define OFF_ITER_MODULE_NAME  565    /* struct kallsym_iter (v6.1, 632 bytes) */
+#define MODULE_NAME_MAX       56
+
 /* Helpers provided by the loaded kernelsu module (static symbols, found via
  * /proc/kallsyms by the user-space loader and patched to SHN_ABS). */
 extern ssize_t my_write_context(struct file *file, char *buf, size_t size);
@@ -142,6 +159,67 @@ static int kp_faccessat2_pre(struct kprobe *p, struct pt_regs *regs)
     return 0;
 }
 
+/* ---------- hide module list / kallsyms from app uids ---------- */
+
+static bool kp_hidden_mod(const char *n)
+{
+    return !strcmp(n, "ksupatch") || !strcmp(n, "kernelsu");
+}
+
+static int kp_modshow_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    const char *name;
+    unsigned long node;
+
+    (void)p;
+    if (current_uid().val < 10000)
+        return 0;
+    /* m_show(m, p): p points at struct module::list (offset 8) */
+    node = regs->regs[1];
+    if (!node)
+        return 0;
+    name = (const char *)(node - OFF_MOD_LIST + OFF_MOD_NAME);
+    if (!kp_hidden_mod(name))
+        return 0;
+    /* skip the original m_show(): return 0 directly */
+    regs->regs[0] = 0;
+    instruction_pointer_set(regs, regs->regs[30]);
+    return 1;
+}
+
+static int kp_ksymshow_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    void *iter;
+    const char *modname;
+
+    (void)p;
+    if (current_uid().val < 10000)
+        return 0;
+    /* s_show(struct seq_file *m, void *p): iter = m->private */
+    if (!regs->regs[0])
+        return 0;
+    iter = READ_ONCE(*(void **)(regs->regs[0] + OFF_SEQ_PRIVATE));
+    if (!iter)
+        return 0;
+    modname = (const char *)iter + OFF_ITER_MODULE_NAME;
+    if (modname[0] != 'k')
+        return 0;
+    if (strncmp(modname, "ksupatch", MODULE_NAME_MAX) &&
+        strncmp(modname, "kernelsu", MODULE_NAME_MAX))
+        return 0;
+    /* skip printing this symbol */
+    regs->regs[0] = 0;
+    instruction_pointer_set(regs, regs->regs[30]);
+    return 1;
+}
+
+static struct kprobe kp_modshow = {
+    .pre_handler = kp_modshow_pre,
+};
+static struct kprobe kp_ksymshow = {
+    .pre_handler = kp_ksymshow_pre,
+};
+
 /* ---------- probe definitions and init/exit ---------- */
 
 static struct kprobe kp_sel_open = {
@@ -170,6 +248,7 @@ static struct kprobe kp_faccessat2 = {
 };
 
 static bool open_ok, access_hooked, context_ok, setproc_ok, statx_ok, faccessat2_ok;
+static bool modshow_ok, ksymshow_ok;
 
 static int reg_one(struct kprobe *kp, const char *label)
 {
@@ -195,6 +274,21 @@ static int __init ksupatch_init(void)
         }
         if (!reg_one(&kp_faccessat2, "faccessat2")) {
             faccessat2_ok = true;
+            ok++;
+        }
+    }
+
+    if (enable_hide) {
+        unsigned long slide = (unsigned long)&register_kprobe - LINK_register_kprobe;
+
+        kp_modshow.addr = (kprobe_opcode_t *)(LINK_m_show + slide);
+        if (!reg_one(&kp_modshow, "proc_modules_m_show")) {
+            modshow_ok = true;
+            ok++;
+        }
+        kp_ksymshow.addr = (kprobe_opcode_t *)(LINK_s_show + slide);
+        if (!reg_one(&kp_ksymshow, "kallsyms_s_show")) {
+            ksymshow_ok = true;
             ok++;
         }
     }
@@ -270,6 +364,10 @@ err:
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
         unregister_kprobe(&kp_faccessat2);
+    if (modshow_ok)
+        unregister_kprobe(&kp_modshow);
+    if (ksymshow_ok)
+        unregister_kprobe(&kp_ksymshow);
     if (kp_own_status_page) {
         __free_page(kp_own_status_page);
         kp_own_status_page = NULL;
@@ -292,6 +390,10 @@ static void __exit ksupatch_exit(void)
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
         unregister_kprobe(&kp_faccessat2);
+    if (modshow_ok)
+        unregister_kprobe(&kp_modshow);
+    if (ksymshow_ok)
+        unregister_kprobe(&kp_ksymshow);
     if (kp_own_status_page) {
         __free_page(kp_own_status_page);
         kp_own_status_page = NULL;

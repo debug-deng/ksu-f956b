@@ -226,6 +226,10 @@ jobs:
                M=/tmp/ksupatch modules -j"$(nproc)"
           test -f /tmp/ksupatch/ksupatch.ko || (echo "ksupatch build failed"; exit 1)
           ls -la /tmp/ksupatch/ksupatch.ko
+          # ACK headers put struct module::exit at 0x3c8, the Samsung EZK4
+          # kernel has it at 0x3d8 (0x3c8 is target_list there). Move the
+          # cleanup_module relocation so the loader does not corrupt the list.
+          python3 "$GITHUB_WORKSPACE/scripts/ksupatch/patch_reloc.py" /tmp/ksupatch/ksupatch.ko
           VERMAGIC=$(modinfo /tmp/ksupatch/ksupatch.ko | awk '/^vermagic:/{print $2}')
           echo "ksupatch vermagic=$VERMAGIC"
           echo "KSUPATCH=/tmp/ksupatch/ksupatch.ko" >> $GITHUB_ENV
