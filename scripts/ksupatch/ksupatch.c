@@ -169,7 +169,7 @@ static struct kprobe kp_faccessat2 = {
     .pre_handler = kp_faccessat2_pre,
 };
 
-static bool open_ok, access_ok, context_ok, setproc_ok, statx_ok, faccessat2_ok;
+static bool open_ok, access_hooked, context_ok, setproc_ok, statx_ok, faccessat2_ok;
 
 static int reg_one(struct kprobe *kp, const char *label)
 {
@@ -232,7 +232,7 @@ static int __init ksupatch_init(void)
             ok++;
         }
         if (!reg_one(&kp_sel_access, "sel_write_access")) {
-            access_ok = true;
+            access_hooked = true;
             ok++;
         }
         if (!reg_one(&kp_sel_context, "sel_write_context")) {
@@ -260,7 +260,7 @@ static int __init ksupatch_init(void)
 err:
     if (open_ok)
         unregister_kprobe(&kp_sel_open);
-    if (access_ok)
+    if (access_hooked)
         unregister_kprobe(&kp_sel_access);
     if (context_ok)
         unregister_kprobe(&kp_sel_context);
@@ -282,7 +282,7 @@ static void __exit ksupatch_exit(void)
 {
     if (open_ok)
         unregister_kprobe(&kp_sel_open);
-    if (access_ok)
+    if (access_hooked)
         unregister_kprobe(&kp_sel_access);
     if (context_ok)
         unregister_kprobe(&kp_sel_context);
