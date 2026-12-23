@@ -36,6 +36,7 @@
 #include <linux/kobject.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include <linux/slab.h>
 #include <linux/mutex.h>
 #include <asm/ptrace.h>
 
@@ -74,9 +75,22 @@ extern struct page *fake_status;
 /* kernelsu's snapshot of the policy as loaded by init, before KSU types/rules
  * were added (struct selinux_policy *backup_sepolicy in selinux/rules.c). */
 extern void *backup_sepolicy;
-/* vmlinux export: int security_read_policy(struct selinux_policy *policy,
- *                     void **data, size_t *len) */
-extern int security_read_policy(void *policy, void **data, size_t *len);
+/* vmlinux export: int security_read_policy(struct selinux_state *state,
+ *                     void **data, size_t *len)
+ * NOTE (verified on vmlinux.elf of F956BXXS4EZK4): the first argument is the
+ * *state*, and the function does `pol = state->policy` (offset 0x50), reads
+ * pol->policydb.len (policy+0x248), vmalloc_user()s it and policydb_write()s
+ * it. Passing a struct selinux_policy * here dereferences garbage -> panic. */
+extern int security_read_policy(void *state, void **data, size_t *len);
+
+/* Proxy for struct selinux_state (BTF: size 136, policy at byte offset 80,
+ * policy_mutex at 88). Only the policy field is read by security_read_policy(),
+ * so a zeroed stack copy with policy pointed at backup_sepolicy is enough. */
+struct kp_proxy_selinux_state {
+    u8 pad0[80];
+    void *policy;
+    u8 pad1[48];
+};
 
 /* Same layout as struct selinux_kernel_status (Linux 6.1, arm64). */
 struct kp_selinux_status {
@@ -138,6 +152,7 @@ static DEFINE_MUTEX(kp_stock_policy_lock);
 
 static int kp_build_stock_policy(void)
 {
+    struct kp_proxy_selinux_state st;
     void *pol, *data = NULL;
     size_t len = 0;
     int ret;
@@ -145,26 +160,40 @@ static int kp_build_stock_policy(void)
     pol = READ_ONCE(backup_sepolicy);
     if (!pol)
         return -ENOENT;
-    ret = security_read_policy(pol, &data, &len);
-    if (ret)
+    memset(&st, 0, sizeof(st));
+    st.policy = pol;
+    ret = security_read_policy(&st, &data, &len);
+    if (ret) {
+        if (data)
+            vfree(data);
+        pr_err("ksupatch: security_read_policy(backup) failed: %d\n", ret);
         return ret;
-    if (!data || !len)
+    }
+    if (!data || !len) {
+        if (data)
+            vfree(data);
         return -ENOMEM;
+    }
     kp_stock_policy = data;
     kp_stock_policy_len = len;
     pr_info("ksupatch: stock policy snapshot %zu bytes\n", len);
     return 0;
 }
 
-static ssize_t __nocfi kp_read_policy(struct file *filp, char __user *buf,
-                                      size_t count, loff_t *ppos)
+/* Layout of what sel_open_policy() stores in file->private_data and what
+ * sel_read_policy() / sel_release_policy() expect (verified on vmlinux.elf):
+ *   [0] = u64 len, [8] = void *data  (vmalloc'ed, vfree()d on release) */
+struct kp_policy_buf {
+    size_t len;
+    void *data;
+};
+
+static int __nocfi kp_sel_open_policy(struct inode *inode, struct file *filp)
 {
-    loff_t pos;
-    size_t len = kp_stock_policy_len;
-    void *data = kp_stock_policy;
+    struct kp_policy_buf *b;
+    void *copy;
     int ret;
 
-    (void)filp;
     if (!READ_ONCE(kp_stock_policy)) {
         mutex_lock(&kp_stock_policy_lock);
         if (!kp_stock_policy) {
@@ -175,20 +204,23 @@ static ssize_t __nocfi kp_read_policy(struct file *filp, char __user *buf,
             }
         }
         mutex_unlock(&kp_stock_policy_lock);
-        data = READ_ONCE(kp_stock_policy);
-        len = kp_stock_policy_len;
     }
-    pos = *ppos;
-    if (pos < 0)
-        return -EINVAL;
-    if (pos >= len)
-        return 0;
-    if (count > len - pos)
-        count = len - pos;
-    if (count && copy_to_user(buf, (char *)data + pos, count))
-        return -EFAULT;
-    *ppos = pos + count;
-    return count;
+
+    b = kzalloc(sizeof(*b), GFP_KERNEL);
+    if (!b)
+        return -ENOMEM;
+    copy = vmalloc(kp_stock_policy_len);
+    if (!copy) {
+        kfree(b);
+        return -ENOMEM;
+    }
+    memcpy(copy, kp_stock_policy, kp_stock_policy_len);
+    b->len = kp_stock_policy_len;
+    b->data = copy;
+    filp->private_data = b;
+    if (inode)
+        i_size_write(inode, (loff_t)b->len);
+    return 0;
 }
 
 /* ---------- selinux_setprocattr ---------- */
@@ -207,14 +239,14 @@ static int kp_sel_setproc_pre(struct kprobe *p, struct pt_regs *regs)
     return 1;
 }
 
-static int kp_sel_read_policy_pre(struct kprobe *p, struct pt_regs *regs)
+static int kp_sel_open_policy_pre(struct kprobe *p, struct pt_regs *regs)
 {
     (void)p;
     if (current_uid().val < 10000)
         return 0;
-    if (!regs->regs[0] || !regs->regs[1] || !regs->regs[3])
+    if (!regs->regs[1])
         return 0;
-    instruction_pointer_set(regs, (unsigned long)kp_read_policy);
+    instruction_pointer_set(regs, (unsigned long)kp_sel_open_policy);
     return 1;
 }
 
@@ -320,8 +352,8 @@ static struct kprobe kp_sel_setproc = {
     .pre_handler = kp_sel_setproc_pre,
 };
 static struct kprobe kp_sel_policy = {
-    .symbol_name = "sel_read_policy",
-    .pre_handler = kp_sel_read_policy_pre,
+    .symbol_name = "sel_open_policy",
+    .pre_handler = kp_sel_open_policy_pre,
 };
 static struct kprobe kp_statx = {
     .symbol_name = "__arm64_sys_statx",
@@ -422,7 +454,7 @@ static int __init ksupatch_init(void)
             setproc_ok = true;
             ok++;
         }
-        if (!reg_one(&kp_sel_policy, "sel_read_policy")) {
+        if (!reg_one(&kp_sel_policy, "sel_open_policy")) {
             policy_ok = true;
             ok++;
         }
@@ -492,6 +524,11 @@ static void __exit ksupatch_exit(void)
         kp_own_status_page = NULL;
     }
     kp_status_page = NULL;
+    if (kp_stock_policy) {
+        vfree(kp_stock_policy);
+        kp_stock_policy = NULL;
+        kp_stock_policy_len = 0;
+    }
     pr_info("ksupatch: unloaded\n");
 }
 
