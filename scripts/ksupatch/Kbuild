@@ -1,0 +1,4 @@
+# Companion kprobe module for the Samsung F956B EZK4 no-patch-text KernelSU build.
+# Built as an external module against the same prepared kernel tree.
+
+obj-m += ksupatch.o

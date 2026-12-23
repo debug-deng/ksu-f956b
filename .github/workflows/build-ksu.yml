@@ -50,6 +50,7 @@ on:
       - 'scripts/KernelSU-v3.3.1-samsung-kdp-rkp-defex.patch'
       - 'scripts/0002-soft-reboot-module-effective.patch'
       - 'scripts/gen-flask-h.py'
+      - 'scripts/ksupatch/**'
 
 jobs:
   build:
@@ -214,6 +215,21 @@ jobs:
           test -f /tmp/ksu/kernel/kernelsu.ko || (echo "build failed"; exit 1)
           ls -la /tmp/ksu/kernel/kernelsu.ko
 
+      - name: Build ksupatch companion module
+        run: |
+          mkdir -p /tmp/ksupatch
+          cp "$GITHUB_WORKSPACE/scripts/ksupatch/Kbuild" /tmp/ksupatch/Kbuild
+          cp "$GITHUB_WORKSPACE/scripts/ksupatch/ksupatch.c" /tmp/ksupatch/ksupatch.c
+          cd "$KDIR"
+          make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+               ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               M=/tmp/ksupatch modules -j"$(nproc)"
+          test -f /tmp/ksupatch/ksupatch.ko || (echo "ksupatch build failed"; exit 1)
+          ls -la /tmp/ksupatch/ksupatch.ko
+          VERMAGIC=$(modinfo /tmp/ksupatch/ksupatch.ko | awk '/^vermagic:/{print $2}')
+          echo "ksupatch vermagic=$VERMAGIC"
+          echo "KSUPATCH=/tmp/ksupatch/ksupatch.ko" >> $GITHUB_ENV
+
       - name: Verify vermagic and audit against target
         run: |
           KO=/tmp/ksu/kernel/kernelsu.ko
@@ -265,6 +281,13 @@ jobs:
         with:
           name: kernelsu-f956b
           path: /tmp/ksu/kernel/kernelsu.ko
+          if-no-files-found: error
+
+      - name: Upload ksupatch
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksupatch-f956b
+          path: ${{ env.KSUPATCH }}
           if-no-files-found: error
 
       - name: Upload ksud

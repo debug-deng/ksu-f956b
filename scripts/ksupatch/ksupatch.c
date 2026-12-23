@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * ksupatch: small companion kprobe module for the Samsung EZK4
+ * KernelSU (no-patch-text) late-load setup.
+ *
+ * Two jobs (each can be disabled via module param for staged testing):
+ *
+ * 1. enable_selinux=1
+ *    selinux_hide in the loaded kernelsu.ko cannot patch function pointers
+ *    (CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT makes ksu_patch_text() fail with
+ *    -EOPNOTSUPP). Switch its selinuxfs handlers to kprobe-based entry
+ *    redirection and call the helpers that already live in kernelsu.ko:
+ *      - sel_open_handle_status  -> serve a stock-looking status page
+ *      - sel_write_access        -> my_write_access (backup_sepolicy)
+ *      - sel_write_context       -> my_write_context (backup_sepolicy)
+ *      - selinux_setprocattr     -> my_setprocattr for name=="current"
+ *
+ * 2. enable_timing=1
+ *    The active community ksud's kernelsu.ko puts kprobes on newfstatat /
+ *    faccessat but not on statx / faccessat2, so newfstatat:statx timing
+ *    ratio leaks KSU presence. Add equal-cost dummy kprobes on the baseline
+ *    syscalls so both sides of the ratio include kprobe overhead.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/kprobes.h>
+#include <linux/ptrace.h>
+#include <linux/sched.h>
+#include <linux/cred.h>
+#include <linux/fs.h>
+#include <linux/mm.h>
+#include <linux/gfp.h>
+#include <linux/string.h>
+#include <linux/errno.h>
+#include <linux/kobject.h>
+#include <asm/ptrace.h>
+
+static bool enable_selinux = true;
+module_param(enable_selinux, bool, 0);
+MODULE_PARM_DESC(enable_selinux, "redirect selinuxfs handlers to kernelsu helpers");
+
+static bool enable_timing = true;
+module_param(enable_timing, bool, 0);
+MODULE_PARM_DESC(enable_timing, "add dummy kprobes on statx/faccessat2");
+
+/* Helpers provided by the loaded kernelsu module (static symbols, found via
+ * /proc/kallsyms by the user-space loader and patched to SHN_ABS). */
+extern ssize_t my_write_context(struct file *file, char *buf, size_t size);
+extern ssize_t my_write_access(struct file *file, char *buf, size_t size);
+extern int my_setprocattr(const char *name, void *value, size_t size);
+
+/* Same layout as struct selinux_kernel_status (Linux 6.1, arm64). */
+struct kp_selinux_status {
+    u32 version;
+    u32 sequence;
+    u8 enforcing;
+    u8 pad0[3];
+    u32 policyload;
+    u8 deny_unknown;
+    u8 pad1[3];
+};
+
+static struct page *kp_status_page;
+
+/* ---------- selinuxfs status open ---------- */
+
+static int __nocfi kp_sel_open_status(struct inode *inode, struct file *filp)
+{
+    (void)inode;
+    filp->private_data = kp_status_page;
+    return 0;
+}
+
+static int kp_sel_open_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    (void)p;
+    if (!kp_status_page || current_uid().val < 10000)
+        return 0;
+    instruction_pointer_set(regs, (unsigned long)kp_sel_open_status);
+    return 1;
+}
+
+/* ---------- selinuxfs access / context write ---------- */
+
+static int kp_sel_access_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    (void)p;
+    if (current_uid().val < 10000)
+        return 0;
+    instruction_pointer_set(regs, (unsigned long)my_write_access);
+    return 1;
+}
+
+static int kp_sel_context_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    (void)p;
+    if (current_uid().val < 10000)
+        return 0;
+    instruction_pointer_set(regs, (unsigned long)my_write_context);
+    return 1;
+}
+
+/* ---------- selinux_setprocattr ---------- */
+
+static int kp_sel_setproc_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    const char *name;
+
+    (void)p;
+    if (current_uid().val < 10000)
+        return 0;
+    name = (const char *)regs->regs[0];
+    if (!name || strcmp(name, "current"))
+        return 0;
+    instruction_pointer_set(regs, (unsigned long)my_setprocattr);
+    return 1;
+}
+
+/* ---------- timing equalizer for statx / faccessat2 ---------- */
+
+static volatile u32 kp_timing_sink;
+
+static int kp_statx_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    (void)p;
+    (void)regs;
+    /* mirror the cheap work the sucompat pre-handlers do on the
+     * newfstatat/faccessat side so the two syscall timings stay balanced */
+    kp_timing_sink += current_uid().val + 1;
+    return 0;
+}
+
+static int kp_faccessat2_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    (void)p;
+    (void)regs;
+    kp_timing_sink += current_uid().val + 1;
+    return 0;
+}
+
+/* ---------- probe definitions and init/exit ---------- */
+
+static struct kprobe kp_sel_open = {
+    .symbol_name = "sel_open_handle_status",
+    .pre_handler = kp_sel_open_pre,
+};
+static struct kprobe kp_sel_access = {
+    .symbol_name = "sel_write_access",
+    .pre_handler = kp_sel_access_pre,
+};
+static struct kprobe kp_sel_context = {
+    .symbol_name = "sel_write_context",
+    .pre_handler = kp_sel_context_pre,
+};
+static struct kprobe kp_sel_setproc = {
+    .symbol_name = "selinux_setprocattr",
+    .pre_handler = kp_sel_setproc_pre,
+};
+static struct kprobe kp_statx = {
+    .symbol_name = "__arm64_sys_statx",
+    .pre_handler = kp_statx_pre,
+};
+static struct kprobe kp_faccessat2 = {
+    .symbol_name = "__arm64_sys_faccessat2",
+    .pre_handler = kp_faccessat2_pre,
+};
+
+static bool open_ok, access_ok, context_ok, setproc_ok, statx_ok, faccessat2_ok;
+
+static int reg_one(struct kprobe *kp, const char *label)
+{
+    int ret = register_kprobe(kp);
+
+    if (ret)
+        pr_err("ksupatch: register %s failed: %d\n", label, ret);
+    else
+        pr_info("ksupatch: registered %s at %px\n", label, kp->addr);
+    return ret;
+}
+
+static int __init ksupatch_init(void)
+{
+    int ok = 0;
+
+    pr_info("ksupatch: init selinux=%d timing=%d\n", enable_selinux, enable_timing);
+
+    if (enable_timing) {
+        if (!reg_one(&kp_statx, "statx")) {
+            statx_ok = true;
+            ok++;
+        }
+        if (!reg_one(&kp_faccessat2, "faccessat2")) {
+            faccessat2_ok = true;
+            ok++;
+        }
+    }
+
+    if (enable_selinux) {
+        struct kp_selinux_status *st;
+
+        kp_status_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!kp_status_page) {
+            pr_err("ksupatch: alloc_page failed\n");
+            goto err;
+        }
+        st = page_address(kp_status_page);
+        /* Values a stock 6.1 status page is created with when the page is
+         * allocated lazily after boot (sequence 0, policyload 0). */
+        st->version = 1;
+        st->sequence = 0;
+        st->enforcing = 1;
+        st->policyload = 0;
+        st->deny_unknown = 1;
+
+        if (!reg_one(&kp_sel_open, "sel_open_handle_status")) {
+            open_ok = true;
+            ok++;
+        }
+        if (!reg_one(&kp_sel_access, "sel_write_access")) {
+            access_ok = true;
+            ok++;
+        }
+        if (!reg_one(&kp_sel_context, "sel_write_context")) {
+            context_ok = true;
+            ok++;
+        }
+        if (!reg_one(&kp_sel_setproc, "selinux_setprocattr")) {
+            setproc_ok = true;
+            ok++;
+        }
+    }
+
+    if (!ok) {
+        pr_err("ksupatch: no probe registered\n");
+        goto err;
+    }
+
+#ifdef MODULE
+    /* Hide from /sys/module like the kernelsu module does. */
+    kobject_del(&THIS_MODULE->mkobj.kobj);
+#endif
+    pr_info("ksupatch: loaded (%d probes)\n", ok);
+    return 0;
+
+err:
+    if (open_ok)
+        unregister_kprobe(&kp_sel_open);
+    if (access_ok)
+        unregister_kprobe(&kp_sel_access);
+    if (context_ok)
+        unregister_kprobe(&kp_sel_context);
+    if (setproc_ok)
+        unregister_kprobe(&kp_sel_setproc);
+    if (statx_ok)
+        unregister_kprobe(&kp_statx);
+    if (faccessat2_ok)
+        unregister_kprobe(&kp_faccessat2);
+    if (kp_status_page) {
+        __free_page(kp_status_page);
+        kp_status_page = NULL;
+    }
+    return -ENODEV;
+}
+
+static void __exit ksupatch_exit(void)
+{
+    if (open_ok)
+        unregister_kprobe(&kp_sel_open);
+    if (access_ok)
+        unregister_kprobe(&kp_sel_access);
+    if (context_ok)
+        unregister_kprobe(&kp_sel_context);
+    if (setproc_ok)
+        unregister_kprobe(&kp_sel_setproc);
+    if (statx_ok)
+        unregister_kprobe(&kp_statx);
+    if (faccessat2_ok)
+        unregister_kprobe(&kp_faccessat2);
+    if (kp_status_page) {
+        __free_page(kp_status_page);
+        kp_status_page = NULL;
+    }
+    pr_info("ksupatch: unloaded\n");
+}
+
+module_init(ksupatch_init);
+module_exit(ksupatch_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("ksupatch");
+MODULE_DESCRIPTION("KernelSU Samsung EZK4 companion kprobes");
