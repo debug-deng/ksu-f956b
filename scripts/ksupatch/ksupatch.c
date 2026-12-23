@@ -34,6 +34,9 @@
 #include <linux/string.h>
 #include <linux/errno.h>
 #include <linux/kobject.h>
+#include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include <linux/mutex.h>
 #include <asm/ptrace.h>
 
 static bool enable_selinux = true;
@@ -68,6 +71,12 @@ extern ssize_t my_write_access(struct file *file, char *buf, size_t size);
 extern int my_setprocattr(const char *name, void *value, size_t size);
 /* Page that kernelsu's initialize_fake_status() filled with stock-like values. */
 extern struct page *fake_status;
+/* kernelsu's snapshot of the policy as loaded by init, before KSU types/rules
+ * were added (struct selinux_policy *backup_sepolicy in selinux/rules.c). */
+extern void *backup_sepolicy;
+/* vmlinux export: int security_read_policy(struct selinux_policy *policy,
+ *                     void **data, size_t *len) */
+extern int security_read_policy(void *policy, void **data, size_t *len);
 
 /* Same layout as struct selinux_kernel_status (Linux 6.1, arm64). */
 struct kp_selinux_status {
@@ -121,6 +130,67 @@ static int kp_sel_context_pre(struct kprobe *p, struct pt_regs *regs)
     return 1;
 }
 
+/* ---------- /sys/fs/selinux/policy (binary policy read) ---------- */
+
+static void *kp_stock_policy;
+static size_t kp_stock_policy_len;
+static DEFINE_MUTEX(kp_stock_policy_lock);
+
+static int kp_build_stock_policy(void)
+{
+    void *pol, *data = NULL;
+    size_t len = 0;
+    int ret;
+
+    pol = READ_ONCE(backup_sepolicy);
+    if (!pol)
+        return -ENOENT;
+    ret = security_read_policy(pol, &data, &len);
+    if (ret)
+        return ret;
+    if (!data || !len)
+        return -ENOMEM;
+    kp_stock_policy = data;
+    kp_stock_policy_len = len;
+    pr_info("ksupatch: stock policy snapshot %zu bytes\n", len);
+    return 0;
+}
+
+static ssize_t __nocfi kp_read_policy(struct file *filp, char __user *buf,
+                                      size_t count, loff_t *ppos)
+{
+    loff_t pos;
+    size_t len = kp_stock_policy_len;
+    void *data = kp_stock_policy;
+    int ret;
+
+    (void)filp;
+    if (!READ_ONCE(kp_stock_policy)) {
+        mutex_lock(&kp_stock_policy_lock);
+        if (!kp_stock_policy) {
+            ret = kp_build_stock_policy();
+            if (ret) {
+                mutex_unlock(&kp_stock_policy_lock);
+                return ret;
+            }
+        }
+        mutex_unlock(&kp_stock_policy_lock);
+        data = READ_ONCE(kp_stock_policy);
+        len = kp_stock_policy_len;
+    }
+    pos = *ppos;
+    if (pos < 0)
+        return -EINVAL;
+    if (pos >= len)
+        return 0;
+    if (count > len - pos)
+        count = len - pos;
+    if (count && copy_to_user(buf, (char *)data + pos, count))
+        return -EFAULT;
+    *ppos = pos + count;
+    return count;
+}
+
 /* ---------- selinux_setprocattr ---------- */
 
 static int kp_sel_setproc_pre(struct kprobe *p, struct pt_regs *regs)
@@ -134,6 +204,17 @@ static int kp_sel_setproc_pre(struct kprobe *p, struct pt_regs *regs)
     if (!name || strcmp(name, "current"))
         return 0;
     instruction_pointer_set(regs, (unsigned long)my_setprocattr);
+    return 1;
+}
+
+static int kp_sel_read_policy_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    (void)p;
+    if (current_uid().val < 10000)
+        return 0;
+    if (!regs->regs[0] || !regs->regs[1] || !regs->regs[3])
+        return 0;
+    instruction_pointer_set(regs, (unsigned long)kp_read_policy);
     return 1;
 }
 
@@ -238,6 +319,10 @@ static struct kprobe kp_sel_setproc = {
     .symbol_name = "selinux_setprocattr",
     .pre_handler = kp_sel_setproc_pre,
 };
+static struct kprobe kp_sel_policy = {
+    .symbol_name = "sel_read_policy",
+    .pre_handler = kp_sel_read_policy_pre,
+};
 static struct kprobe kp_statx = {
     .symbol_name = "__arm64_sys_statx",
     .pre_handler = kp_statx_pre,
@@ -247,7 +332,7 @@ static struct kprobe kp_faccessat2 = {
     .pre_handler = kp_faccessat2_pre,
 };
 
-static bool open_ok, access_hooked, context_ok, setproc_ok, statx_ok, faccessat2_ok;
+static bool open_ok, access_hooked, context_ok, setproc_ok, policy_ok, statx_ok, faccessat2_ok;
 static bool modshow_ok, ksymshow_ok;
 
 static int reg_one(struct kprobe *kp, const char *label)
@@ -265,7 +350,7 @@ static int __init ksupatch_init(void)
 {
     int ok = 0;
 
-    pr_info("ksupatch: init selinux=%d timing=%d\n", enable_selinux, enable_timing);
+    pr_info("ksupatch: init selinux=%d timing=%d hide=%d\n", enable_selinux, enable_timing, enable_hide);
 
     if (enable_timing) {
         if (!reg_one(&kp_statx, "statx")) {
@@ -337,6 +422,10 @@ static int __init ksupatch_init(void)
             setproc_ok = true;
             ok++;
         }
+        if (!reg_one(&kp_sel_policy, "sel_read_policy")) {
+            policy_ok = true;
+            ok++;
+        }
     }
 
     if (!ok) {
@@ -360,6 +449,8 @@ err:
         unregister_kprobe(&kp_sel_context);
     if (setproc_ok)
         unregister_kprobe(&kp_sel_setproc);
+    if (policy_ok)
+        unregister_kprobe(&kp_sel_policy);
     if (statx_ok)
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
@@ -386,6 +477,8 @@ static void __exit ksupatch_exit(void)
         unregister_kprobe(&kp_sel_context);
     if (setproc_ok)
         unregister_kprobe(&kp_sel_setproc);
+    if (policy_ok)
+        unregister_kprobe(&kp_sel_policy);
     if (statx_ok)
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
