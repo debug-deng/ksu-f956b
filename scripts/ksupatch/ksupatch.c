@@ -52,6 +52,96 @@ static bool enable_hide = true;
 module_param(enable_hide, bool, 0);
 MODULE_PARM_DESC(enable_hide, "hide ksupatch/kernelsu from /proc/modules and /proc/kallsyms for app uids");
 
+/* 3. enable_root_hide=1
+ *    The 12.5.5 CMCC app runs two independent root path scans at startup:
+ *    the app process itself stat()s a RootBeer-style su path list with
+ *    newfstatat(), and libDexHelper faccessat()s an extended su list.  On this
+ *    temporary-root setup /system/bin/su really exists (served from /data via
+ *    the hidden mount), so both scans would return success.  Shortcut the
+ *    matching syscalls to -ENOENT for the configured app uid so the app sees
+ *    a clean device, while su stays usable for root shells and allowlisted
+ *    apps.
+ */
+static bool enable_root_hide = true;
+module_param(enable_root_hide, bool, 0);
+MODULE_PARM_DESC(enable_root_hide, "hide su/root paths from newfstatat/faccessat for hide_uid");
+
+static int hide_uid = 10455;
+module_param(hide_uid, int, 0);
+MODULE_PARM_DESC(hide_uid, "app uid to hide root paths from (0 = all app uids >= 10000)");
+
+static const char * const kp_hidden_paths[] = {
+    "/system/bin/su", "/system/xbin/su", "/system/sbin/su",
+    "/system/sd/xbin/su", "/system/bin/failsafe/su",
+    "/system/bin/.ext/su", "/system/usr/we-need-root/su",
+    "/sbin/su", "/su", "/su/bin/su", "/bin/su",
+    "/data/local/su", "/data/local/bin/su", "/data/local/xbin/su",
+    "/vendor/bin/su", "/vendor/xbin/su",
+    "/system/bin/magisk", "/system/xbin/magisk", "/sbin/magisk",
+    "/sbin/.core/mirror", "/sbin/.core/img", "/sbin/.core/db-0/magisk.db",
+    "/data/local/ijm_su", "/data/local/bin/ijm_su", "/data/local/xbin/ijm_su",
+    "/sbin/ijm_su", "/su/bin/ijm_su",
+    "/system/bin/ijm_su", "/system/bin/.ext/ijm_su",
+    "/system/bin/failsafe/ijm_su", "/system/sd/xbin/ijm_su",
+    "/system/usr/we-need-root/ijm_su", "/system/xbin/ijm_su",
+    "/system/app/Superuser.apk", "/system/app/SuperSU.apk",
+    NULL
+};
+
+static bool kp_should_hide(void)
+{
+    uid_t uid = current_uid().val;
+
+    if (hide_uid > 0)
+        return uid == (uid_t)hide_uid;
+    return uid >= 10000;
+}
+
+static bool kp_is_hidden_root_path(const char __user *filename)
+{
+    char buf[64];
+    long n;
+    int i;
+
+    if (!filename)
+        return false;
+    n = strncpy_from_user_nofault(buf, filename, sizeof(buf));
+    if (n <= 0 || n >= (long)sizeof(buf))
+        return false;
+    buf[sizeof(buf) - 1] = '\0';
+    for (i = 0; kp_hidden_paths[i]; i++) {
+        if (!strcmp(buf, kp_hidden_paths[i]))
+            return true;
+    }
+    return false;
+}
+
+/* Redirect target for the syscall wrappers: same calling convention
+ * (x0 = pointer to the syscall pt_regs), returns -ENOENT to invoke_syscall. */
+static long __nocfi kp_fake_enoent(const struct pt_regs *uregs)
+{
+    (void)uregs;
+    return -ENOENT;
+}
+
+/* The kprobe sits on __arm64_sys_*; its x0 is the user pt_regs pointer, and
+ * syscall arg 2 (filename) lives in that struct's regs[1]. */
+static bool kp_path_arg_is_hidden(struct pt_regs *probe_regs, bool *is_syscall)
+{
+    struct pt_regs *uregs;
+    const char __user *filename;
+
+    *is_syscall = false;
+    if (!kp_should_hide())
+        return false;
+    uregs = (struct pt_regs *)probe_regs->regs[0];
+    if (!uregs)
+        return false;
+    *is_syscall = true;
+    filename = (const char __user *)uregs->regs[1];
+    return kp_is_hidden_root_path(filename);
+}
+
 /* Link-time addresses from the target vmlinux.elf (F956BXXS4EZK4). Runtime
  * base is derived from &register_kprobe minus its link-time address, so this
  * survives KASLR even if the slide changes. */
@@ -256,8 +346,13 @@ static volatile u32 kp_timing_sink;
 
 static int kp_statx_pre(struct kprobe *p, struct pt_regs *regs)
 {
+    bool is_syscall;
     (void)p;
-    (void)regs;
+    if (enable_root_hide &&
+        kp_path_arg_is_hidden(regs, &is_syscall) && is_syscall) {
+        instruction_pointer_set(regs, (unsigned long)kp_fake_enoent);
+        return 1;
+    }
     /* mirror the cheap work the sucompat pre-handlers do on the
      * newfstatat/faccessat side so the two syscall timings stay balanced */
     kp_timing_sink += current_uid().val + 1;
@@ -266,9 +361,38 @@ static int kp_statx_pre(struct kprobe *p, struct pt_regs *regs)
 
 static int kp_faccessat2_pre(struct kprobe *p, struct pt_regs *regs)
 {
+    bool is_syscall;
     (void)p;
-    (void)regs;
+    if (enable_root_hide &&
+        kp_path_arg_is_hidden(regs, &is_syscall) && is_syscall) {
+        instruction_pointer_set(regs, (unsigned long)kp_fake_enoent);
+        return 1;
+    }
     kp_timing_sink += current_uid().val + 1;
+    return 0;
+}
+
+static int kp_faccessat_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    bool is_syscall;
+    (void)p;
+    if (enable_root_hide &&
+        kp_path_arg_is_hidden(regs, &is_syscall) && is_syscall) {
+        instruction_pointer_set(regs, (unsigned long)kp_fake_enoent);
+        return 1;
+    }
+    return 0;
+}
+
+static int kp_newfstatat_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    bool is_syscall;
+    (void)p;
+    if (enable_root_hide &&
+        kp_path_arg_is_hidden(regs, &is_syscall) && is_syscall) {
+        instruction_pointer_set(regs, (unsigned long)kp_fake_enoent);
+        return 1;
+    }
     return 0;
 }
 
@@ -363,8 +487,17 @@ static struct kprobe kp_faccessat2 = {
     .symbol_name = "__arm64_sys_faccessat2",
     .pre_handler = kp_faccessat2_pre,
 };
+static struct kprobe kp_faccessat = {
+    .symbol_name = "__arm64_sys_faccessat",
+    .pre_handler = kp_faccessat_pre,
+};
+static struct kprobe kp_newfstatat = {
+    .symbol_name = "__arm64_sys_newfstatat",
+    .pre_handler = kp_newfstatat_pre,
+};
 
 static bool open_ok, access_hooked, context_ok, setproc_ok, policy_ok, statx_ok, faccessat2_ok;
+static bool faccessat_ok, newfstatat_ok;
 static bool modshow_ok, ksymshow_ok;
 
 static int reg_one(struct kprobe *kp, const char *label)
@@ -391,6 +524,17 @@ static int __init ksupatch_init(void)
         }
         if (!reg_one(&kp_faccessat2, "faccessat2")) {
             faccessat2_ok = true;
+            ok++;
+        }
+    }
+
+    if (enable_root_hide) {
+        if (!reg_one(&kp_faccessat, "faccessat")) {
+            faccessat_ok = true;
+            ok++;
+        }
+        if (!reg_one(&kp_newfstatat, "newfstatat")) {
+            newfstatat_ok = true;
             ok++;
         }
     }
@@ -487,6 +631,10 @@ err:
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
         unregister_kprobe(&kp_faccessat2);
+    if (faccessat_ok)
+        unregister_kprobe(&kp_faccessat);
+    if (newfstatat_ok)
+        unregister_kprobe(&kp_newfstatat);
     if (modshow_ok)
         unregister_kprobe(&kp_modshow);
     if (ksymshow_ok)
@@ -515,6 +663,10 @@ static void __exit ksupatch_exit(void)
         unregister_kprobe(&kp_statx);
     if (faccessat2_ok)
         unregister_kprobe(&kp_faccessat2);
+    if (faccessat_ok)
+        unregister_kprobe(&kp_faccessat);
+    if (newfstatat_ok)
+        unregister_kprobe(&kp_newfstatat);
     if (modshow_ok)
         unregister_kprobe(&kp_modshow);
     if (ksymshow_ok)
