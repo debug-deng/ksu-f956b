@@ -220,6 +220,7 @@ jobs:
           mkdir -p /tmp/ksupatch
           cp "$GITHUB_WORKSPACE/scripts/ksupatch/Kbuild" /tmp/ksupatch/Kbuild
           cp "$GITHUB_WORKSPACE/scripts/ksupatch/ksupatch.c" /tmp/ksupatch/ksupatch.c
+          cp "$GITHUB_WORKSPACE/scripts/ksupatch/ksproot.c" /tmp/ksupatch/ksproot.c
           cd "$KDIR"
           make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
                ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
@@ -292,6 +293,13 @@ jobs:
         with:
           name: ksupatch-f956b
           path: ${{ env.KSUPATCH }}
+          if-no-files-found: error
+
+      - name: Upload ksproot test module
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksproot-f956b
+          path: /tmp/ksupatch/ksproot.ko
           if-no-files-found: error
 
       - name: Upload ksud

@@ -2,3 +2,4 @@
 # Built as an external module against the same prepared kernel tree.
 
 obj-m += ksupatch.o
+obj-m += ksproot.o
