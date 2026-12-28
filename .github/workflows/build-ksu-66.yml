@@ -126,16 +126,22 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/gen-flask-h-66.py"
           ls -la "$KDIR/security/selinux/include/flask.h" "$KDIR/security/selinux/include/av_permissions.h"
 
-      - name: Build kernelsu.ko with exact vermagic
+      - name: Run olddefconfig and modules_prepare (verbose serial)
         run: |
-          EXPECTED="${{ inputs.expected_vermagic }}"
           cd "$KDIR"
           touch abi_symbollist.raw
           ln -sf "$VMLINUX" "$KDIR/vmlinux"
           make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
                ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-               LOCALVERSION= \
-               olddefconfig modules_prepare -j"$(nproc)"
+               LOCALVERSION= olddefconfig
+          make V=1 -j1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+               ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               LOCALVERSION= modules_prepare
+
+      - name: Build kernelsu.ko with exact vermagic
+        run: |
+          EXPECTED="${{ inputs.expected_vermagic }}"
+          cd "$KDIR"
           echo "$EXPECTED" > include/config/kernel.release
           sed -i "s|^#define UTS_RELEASE .*|#define UTS_RELEASE \"$EXPECTED\"|" include/generated/utsrelease.h
           grep -E '^UTS_RELEASE' include/generated/utsrelease.h
