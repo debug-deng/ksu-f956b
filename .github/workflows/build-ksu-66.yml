@@ -51,14 +51,26 @@ jobs:
           echo "apt update..."
           export DEBIAN_FRONTEND=noninteractive
           APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3"
+          # Bypass flaky azure.archive.ubuntu.com mirrorlist; use direct archive.ubuntu.com
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g; s|https://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
+          fi
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo grep -rl 'azure.archive.ubuntu.com' /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo sed -i 's|azure.archive.ubuntu.com|archive.ubuntu.com|g'
+          fi
+          echo "sources.list head:"
+          head -n 8 /etc/apt/sources.list || true
           timeout -k 10 180 sudo -E apt-get $APT_OPTS update
           echo "apt install..."
-          timeout -k 10 420 sudo -E apt-get $APT_OPTS install -y --no-install-recommends \
+          # Use preinstalled rustup toolchain for cargo/rustc; only pull bindgen from apt.
+          timeout -k 10 240 sudo -E apt-get $APT_OPTS install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
-            libncurses-dev dwarves zstd cpio xz-utils unzip \
+            libncurses-dev zstd cpio xz-utils unzip \
             binutils-aarch64-linux-gnu \
-            rustc cargo rustfmt bindgen \
+            bindgen \
             python3-pyelftools
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo --version && rustc --version
           echo "pyelftools check..."
           python3 -c "import elftools; print('pyelftools ok')"
           echo "downloading NDK..."
