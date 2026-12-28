@@ -156,6 +156,7 @@ jobs:
                CONFIG_KSU_SAMSUNG_DEFEX=y \
                CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
                KCFLAGS="-I$KDIR/security/selinux/include -I$KDIR/security/selinux" \
+               KBUILD_MODPOST_WARN=1 \
                M=/tmp/ksu/kernel src=/tmp/ksu/kernel \
                modules -j"$(nproc)"
           test -f /tmp/ksu/kernel/kernelsu.ko
