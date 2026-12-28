@@ -48,20 +48,27 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          echo "apt update..."
+          export DEBIAN_FRONTEND=noninteractive
+          timeout 300 sudo -E apt-get update -y
+          echo "apt install..."
+          timeout 600 sudo -E apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
-            libncurses-dev dwarves zstd cpio xz-utils unzip kmod \
+            libncurses-dev dwarves zstd cpio xz-utils unzip \
             binutils-aarch64-linux-gnu \
-            clang llvm bindgen libclang-dev \
-            rustc cargo rustfmt python3-pip
-          pip3 install pyelftools
+            rustc cargo rustfmt bindgen \
+            python3-pip
+          echo "pip install pyelftools..."
+          timeout 180 pip3 install pyelftools
+          echo "downloading NDK..."
           ANDROID_NDK_VERSION=r27c
-          wget -q "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -O /tmp/ndk.zip
+          curl -L --fail --connect-timeout 20 --max-time 300 -sS "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+          echo "unzipping NDK..."
           sudo mkdir -p /opt/android-ndk
-          sudo unzip -q /tmp/ndk.zip -d /opt/android-ndk
+          timeout 300 sudo unzip -q /tmp/ndk.zip -d /opt/android-ndk
           echo "ANDROID_NDK_HOME=/opt/android-ndk/android-ndk-${ANDROID_NDK_VERSION}" >> $GITHUB_ENV
-          echo "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          echo "/opt/android-ndk/android-ndk-${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          echo "deps done"
 
       - name: Stage kernel source
         run: |
@@ -149,12 +156,12 @@ jobs:
       - name: Verify vermagic and audit against target
         run: |
           KO=/tmp/ksu/kernel/kernelsu.ko
-          VERMAGIC=$(modinfo "$KO" | awk '/^vermagic:/{print $2}')
+          VERMAGIC=$(python3 -c "from elftools.elf.elffile import ELFFile; s=ELFFile(open('$KO','rb')).get_section_by_name('.modinfo').data(); print([l.split(b'=')[1].decode() for l in s.split(b'\x00') if l.startswith(b'vermagic=')][0])")
           EXPECTED="${{ inputs.expected_vermagic }}"
           echo "vermagic=$VERMAGIC"
           echo "expected=$EXPECTED"
           [[ "${VERMAGIC%% *}" == "$EXPECTED" ]] || {
-            echo "::error::vermagic mismatch"; exit 1;
+            echo "::error::vermagic mismatch ($VERMAGIC != $EXPECTED)"; exit 1;
           }
           if ! strings "$KO" | grep -q "patch_text disabled for this Samsung target"; then
             echo "::error::CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT did not take effect"
@@ -171,9 +178,7 @@ jobs:
 
       - name: Build ksud with embedded module
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add aarch64-linux-android
+          timeout 300 rustup target add aarch64-linux-android
           KMI="${{ inputs.kmi_name }}"
           mkdir -p /tmp/ksu/userspace/ksud/bin/aarch64
           cp /tmp/ksu/kernel/kernelsu.ko \
