@@ -119,6 +119,7 @@ jobs:
           git -C /tmp/ksu apply "$GITHUB_WORKSPACE/scripts/0002-soft-reboot-module-effective.patch"
           grep -q 'utils::daemonize(false)?;' /tmp/ksu/userspace/ksud/src/late_load.rs || { echo "daemonize missing"; exit 1; }
           grep -q 'Restarting KernelSU Manager' /tmp/ksu/userspace/ksud/src/late_load.rs || { echo "step14 missing"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/scripts/instrument_pa3q_debug.py" /tmp/ksu
           ln -sfn /tmp/ksu/kernel "$KDIR/drivers/kernelsu"
           grep -q 'drivers/kernelsu/Kconfig' "$KDIR/drivers/Kconfig" || echo 'source "drivers/kernelsu/Kconfig"' >> "$KDIR/drivers/Kconfig"
 
@@ -155,7 +156,7 @@ jobs:
                CONFIG_KSU_SAMSUNG_RKP=y \
                CONFIG_KSU_SAMSUNG_DEFEX=y \
                CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
-               KCFLAGS="-I$KDIR/security/selinux/include -I$KDIR/security/selinux" \
+               KCFLAGS="-I$KDIR/security/selinux/include -I$KDIR/security/selinux -DCONFIG_DEBUG_INFO_BTF_MODULES=1" \
                KBUILD_MODPOST_WARN=1 \
                M=/tmp/ksu/kernel src=/tmp/ksu/kernel \
                modules -j"$(nproc)"
