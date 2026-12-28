@@ -50,22 +50,23 @@ jobs:
         run: |
           echo "apt update..."
           export DEBIAN_FRONTEND=noninteractive
-          timeout 300 sudo -E apt-get update -y
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3"
+          timeout -k 10 180 sudo -E apt-get $APT_OPTS update
           echo "apt install..."
-          timeout 600 sudo -E apt-get install -y --no-install-recommends \
+          timeout -k 10 420 sudo -E apt-get $APT_OPTS install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev dwarves zstd cpio xz-utils unzip \
             binutils-aarch64-linux-gnu \
             rustc cargo rustfmt bindgen \
-            python3-pip
-          echo "pip install pyelftools..."
-          timeout 180 pip3 install pyelftools
+            python3-pyelftools
+          echo "pyelftools check..."
+          python3 -c "import elftools; print('pyelftools ok')"
           echo "downloading NDK..."
           ANDROID_NDK_VERSION=r27c
-          curl -L --fail --connect-timeout 20 --max-time 300 -sS "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+          timeout -k 10 300 curl -4 -L --fail --connect-timeout 20 --max-time 240 -sS "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
           echo "unzipping NDK..."
           sudo mkdir -p /opt/android-ndk
-          timeout 300 sudo unzip -q /tmp/ndk.zip -d /opt/android-ndk
+          timeout -k 10 300 sudo unzip -q /tmp/ndk.zip -d /opt/android-ndk
           echo "ANDROID_NDK_HOME=/opt/android-ndk/android-ndk-${ANDROID_NDK_VERSION}" >> $GITHUB_ENV
           echo "/opt/android-ndk/android-ndk-${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
           echo "deps done"
@@ -79,7 +80,7 @@ jobs:
           echo "cloning $URL @ $REF"
           git clone --depth 1 --branch "$REF" "$URL" "$KDIR"
           echo "KDIR=$KDIR" >> $GITHUB_ENV
-          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' "$KDIR/Makefile" | head -3
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' "$KDIR/Makefile" | sed -n '1,3p'
 
       - name: Stage vmlinux
         run: |
@@ -108,7 +109,7 @@ jobs:
           printf 'CONFIG_KSU_SAMSUNG_KDP=y\nCONFIG_KSU_SAMSUNG_RKP=y\nCONFIG_KSU_SAMSUNG_DEFEX=y\nCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y\n' \
               >> /tmp/work/stock.config
           cp /tmp/work/stock.config "$KDIR/.config"
-          grep -E 'CONFIG_(LOCALVERSION|KSU|MODVERSIONS)' "$KDIR/.config" | head -15
+          grep -E 'CONFIG_(LOCALVERSION|KSU|MODVERSIONS)' "$KDIR/.config" | sed -n '1,15p'
 
       - name: Clone KernelSU v3.3.1 and apply community KDP patches
         run: |
@@ -126,7 +127,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/gen-flask-h-66.py"
           ls -la "$KDIR/security/selinux/include/flask.h" "$KDIR/security/selinux/include/av_permissions.h"
 
-      - name: Run olddefconfig and modules_prepare (verbose serial)
+      - name: Run olddefconfig and modules_prepare
         run: |
           cd "$KDIR"
           touch abi_symbollist.raw
@@ -134,9 +135,10 @@ jobs:
           make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
                ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
                LOCALVERSION= olddefconfig
-          make V=1 -j1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+          make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
                ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-               LOCALVERSION= modules_prepare
+               LOCALVERSION= modules_prepare -j"$(nproc)"
+          echo "modules_prepare exit=$?"
 
       - name: Build kernelsu.ko with exact vermagic
         run: |
@@ -144,7 +146,7 @@ jobs:
           cd "$KDIR"
           echo "$EXPECTED" > include/config/kernel.release
           sed -i "s|^#define UTS_RELEASE .*|#define UTS_RELEASE \"$EXPECTED\"|" include/generated/utsrelease.h
-          grep -E '^UTS_RELEASE' include/generated/utsrelease.h
+          grep -E 'UTS_RELEASE' include/generated/utsrelease.h
           cat include/config/kernel.release
           make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
                ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
