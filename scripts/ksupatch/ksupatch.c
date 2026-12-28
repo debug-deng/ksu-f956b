@@ -13,7 +13,9 @@
  *      - sel_open_handle_status  -> serve a stock-looking status page
  *      - sel_write_access        -> my_write_access (backup_sepolicy)
  *      - sel_write_context       -> my_write_context (backup_sepolicy)
- *      - selinux_setprocattr     -> my_setprocattr for name=="current"
+ *      - selinux_setprocattr     -> my_setprocattr for name=="current",
+ *        kp_setprocattr_other (backup_sepolicy validation) for exec/fscreate/
+ *        keycreate/sockcreate (closes Socket side-channel context leak)
  *
  * 2. enable_timing=1
  *    The active community ksud's kernelsu.ko puts kprobes on newfstatat /
@@ -160,6 +162,14 @@ static bool kp_path_arg_is_hidden(struct pt_regs *probe_regs, bool *is_syscall)
 extern ssize_t my_write_context(struct file *file, char *buf, size_t size);
 extern ssize_t my_write_access(struct file *file, char *buf, size_t size);
 extern int my_setprocattr(const char *name, void *value, size_t size);
+/* kernelsu selinux_hide.c helper: convert context against an explicit policy
+ * (we pass backup_sepolicy, the pre-KSU policy snapshot). 8 args, all in
+ * x0..x7 per AAPCS64. Symbol is present in /proc/kallsyms ([kernelsu]) and
+ * resolved by koload like my_write_context. */
+extern int security_context_to_sid_with_policy(void *policy, const char *scontext,
+                                               u32 scontext_len, u32 *sid,
+                                               u32 def_sid, gfp_t gfp_flags,
+                                               u32 *orig_sid_p, int *orig_rc_p);
 /* Page that kernelsu's initialize_fake_status() filled with stock-like values. */
 extern struct page *fake_status;
 /* kernelsu's snapshot of the policy as loaded by init, before KSU types/rules
@@ -315,6 +325,40 @@ static int __nocfi kp_sel_open_policy(struct inode *inode, struct file *filp)
 
 /* ---------- selinux_setprocattr ---------- */
 
+/* Stock selinux_setprocattr also accepts "exec", "fscreate", "keycreate" and
+ * "sockcreate", and resolves the supplied context against the ACTIVE policy
+ * (security_context_to_sid). For app uids that leaked u:r:ksu:s0,
+ * u:object_r:ksu_file:s0 and u:object_r:lsposed_file:s0 through
+ * /proc/self/attr/sockcreate (write() succeeded instead of -EINVAL, while
+ * /sys/fs/selinux/context already returned -EINVAL via my_write_context).
+ *
+ * my_setprocattr() cannot be reused for these names because it immediately
+ * jumps to original setprocattr for name != "current". Instead validate the
+ * context against backup_sepolicy here and return `size` on success (matching
+ * stock's return value without touching active creds), or -EINVAL on failure.
+ */
+static int __nocfi kp_setprocattr_other(const char *name, void *value, size_t size)
+{
+    void *pol = READ_ONCE(backup_sepolicy);
+    char *str = (char *)value;
+    size_t len = size;
+    u32 sid = 0;
+    int rc;
+
+    (void)name;
+    if (!pol || !str || !len)
+        return pol ? (int)size : -EINVAL;
+    if (str[0] == '\0' || str[0] == '\n')
+        return (int)size;
+    if (str[len - 1] == '\n')
+        len--;
+    rc = security_context_to_sid_with_policy(pol, str, (u32)len, &sid, 0,
+                                             GFP_KERNEL, NULL, NULL);
+    if (rc)
+        return rc;
+    return (int)size;
+}
+
 static int kp_sel_setproc_pre(struct kprobe *p, struct pt_regs *regs)
 {
     const char *name;
@@ -323,10 +367,20 @@ static int kp_sel_setproc_pre(struct kprobe *p, struct pt_regs *regs)
     if (current_uid().val < 10000)
         return 0;
     name = (const char *)regs->regs[0];
-    if (!name || strcmp(name, "current"))
+    if (!name)
         return 0;
-    instruction_pointer_set(regs, (unsigned long)my_setprocattr);
-    return 1;
+    if (name[0] == 'c' && !strcmp(name, "current")) {
+        instruction_pointer_set(regs, (unsigned long)my_setprocattr);
+        return 1;
+    }
+    if ((name[0] == 's' && !strcmp(name, "sockcreate")) ||
+        (name[0] == 'f' && !strcmp(name, "fscreate")) ||
+        (name[0] == 'k' && !strcmp(name, "keycreate")) ||
+        (name[0] == 'e' && !strcmp(name, "exec"))) {
+        instruction_pointer_set(regs, (unsigned long)kp_setprocattr_other);
+        return 1;
+    }
+    return 0;
 }
 
 static int kp_sel_open_policy_pre(struct kprobe *p, struct pt_regs *regs)
