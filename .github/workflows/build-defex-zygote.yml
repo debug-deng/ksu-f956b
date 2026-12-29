@@ -1,0 +1,154 @@
+# Standalone build of defex_zygote_bypass.ko for SM-S9380 (pa3q) S9380ZHSFDZL1.
+# Separate from build-ksu-66.yml / build-ksu.yml (never touches Fold6/F741U or pa3q ksud).
+# Difference from KSU driver build: target Module.symvers (with exact target CRCs)
+# IS copied into $KDIR/Module.symvers so modpost emits populated __versions entries
+# and the resulting .ko can be loaded by stock /system/bin/insmod (CONFIG_MODVERSIONS=y).
+
+name: build-defex-zygote
+
+on:
+  workflow_dispatch:
+    inputs:
+      vmlinux_elf_url:
+        description: 'URL to target stock vmlinux.elf release asset.'
+        required: true
+        default: 'https://github.com/debug-deng/ksu-f956b/releases/download/inputs-pa3q-dzl1/vmlinux.elf'
+      ack_git_url:
+        description: 'ACK kernel git URL.'
+        required: true
+        default: 'https://android.googlesource.com/kernel/common'
+      ack_git_ref:
+        description: 'ACK tag/branch matching target kernel sublevel.'
+        required: true
+        default: 'android15-6.6-2026-04_r8'
+      expected_vermagic:
+        description: 'Exact kernel release string (uname -r).'
+        required: true
+        default: '6.6.127-android15-8-p51d15ae-abogkiS9380ZHSFDZL1-4k'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3"
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g; s|https://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list
+          fi
+          if [ -d /etc/apt/sources.list.d ]; then
+            sudo grep -rl 'azure.archive.ubuntu.com' /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo sed -i 's|azure.archive.ubuntu.com|archive.ubuntu.com|g'
+          fi
+          timeout -k 10 180 sudo -E apt-get $APT_OPTS update
+          timeout -k 10 240 sudo -E apt-get $APT_OPTS install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev zstd cpio xz-utils unzip \
+            binutils-aarch64-linux-gnu \
+            python3-pyelftools
+          ANDROID_NDK_VERSION=r27c
+          timeout -k 10 300 curl -4 -L --fail --connect-timeout 20 --max-time 240 -sS "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+          sudo mkdir -p /opt/android-ndk
+          timeout -k 10 300 sudo unzip -q /tmp/ndk.zip -d /opt/android-ndk
+          echo "/opt/android-ndk/android-ndk-${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+
+      - name: Stage kernel source and vmlinux
+        run: |
+          mkdir -p /tmp/work
+          KDIR=/tmp/work/ack
+          git clone --depth 1 --branch "${{ inputs.ack_git_ref }}" "${{ inputs.ack_git_url }}" "$KDIR"
+          echo "KDIR=$KDIR" >> $GITHUB_ENV
+          curl -4 -L --fail -o /tmp/work/vmlinux.elf "${{ inputs.vmlinux_elf_url }}"
+          echo "VMLINUX=/tmp/work/vmlinux.elf" >> $GITHUB_ENV
+
+      - name: Recover Module.symvers and stock config
+        run: |
+          python3 "$GITHUB_WORKSPACE/scripts/extract_target_symvers.py" \
+              "$VMLINUX" /tmp/work/Module.symvers
+          wc -l /tmp/work/Module.symvers
+          grep -E 'register_kprobe|unregister_kprobe' /tmp/work/Module.symvers
+          "$KDIR/scripts/extract-ikconfig" "$VMLINUX" > /tmp/work/stock.config
+          test -s /tmp/work/stock.config
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y$/# CONFIG_LOCALVERSION_AUTO is not set/' /tmp/work/stock.config
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' /tmp/work/stock.config
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF=y$/# CONFIG_DEBUG_INFO_BTF is not set/' /tmp/work/stock.config
+          sed -i 's/^CONFIG_DEBUG_INFO_BTF_MODULES=y$/# CONFIG_DEBUG_INFO_BTF_MODULES is not set/' /tmp/work/stock.config
+          cp /tmp/work/stock.config "$KDIR/.config"
+
+      - name: Run olddefconfig and modules_prepare
+        run: |
+          cd "$KDIR"
+          touch abi_symbollist.raw
+          ln -sf "$VMLINUX" "$KDIR/vmlinux"
+          make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+               ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               LOCALVERSION= olddefconfig
+          make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+               ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               LOCALVERSION= modules_prepare -j"$(nproc)"
+          # Populate exact target symbol CRCs so modpost writes __versions for insmod
+          cp /tmp/work/Module.symvers "$KDIR/Module.symvers"
+          wc -l "$KDIR/Module.symvers"
+
+      - name: Build defex_zygote_bypass.ko
+        run: |
+          EXPECTED="${{ inputs.expected_vermagic }}"
+          cd "$KDIR"
+          echo "$EXPECTED" > include/config/kernel.release
+          sed -i "s|^#define UTS_RELEASE .*|#define UTS_RELEASE \"$EXPECTED\"|" include/generated/utsrelease.h
+          mkdir -p /tmp/defex
+          cp "$GITHUB_WORKSPACE/modules/defex_zygote/"* /tmp/defex/
+          make CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+               ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               LOCALVERSION= \
+               KCFLAGS="-DCONFIG_DEBUG_INFO_BTF_MODULES=1" \
+               M=/tmp/defex modules -j"$(nproc)"
+          test -f /tmp/defex/defex_zygote_bypass.ko
+          ls -la /tmp/defex/defex_zygote_bypass.ko
+
+      - name: Verify vermagic and symbol CRCs for native insmod
+        run: |
+          python3 - <<'PY'
+          from elftools.elf.elffile import ELFFile
+          ko = '/tmp/defex/defex_zygote_bypass.ko'
+          elf = ELFFile(open(ko, 'rb'))
+          modinfo = elf.get_section_by_name('.modinfo').data().split(b'\x00')
+          vermagic = [s.decode() for s in modinfo if s.startswith(b'vermagic=')][0][len('vermagic='):]
+          expected = '${{ inputs.expected_vermagic }} SMP preempt mod_unload modversions aarch64'
+          print('vermagic:', vermagic)
+          assert vermagic == expected, (vermagic, expected)
+
+          symtab = elf.get_section_by_name('.symtab')
+          undef = sorted({s.name for s in symtab.iter_symbols() if s['st_shndx'] == 'SHN_UNDEF' and s.name})
+          print('undefined symbols:', undef)
+
+          versions = {}
+          for line in open('/tmp/work/Module.symvers'):
+              parts = line.rstrip('\n').split('\t')
+              versions[parts[1]] = int(parts[0], 16)
+          vsec = elf.get_section_by_name('__versions')
+          assert vsec is not None, 'missing __versions section'
+          vdata = vsec.data()
+          mvers = {}
+          for off in range(0, len(vdata), 64):
+              crc = int.from_bytes(vdata[off:off+4], 'little')
+              name = vdata[off+8:off+64].split(b'\x00', 1)[0].decode()
+              mvers[name] = crc
+          print('module __versions:', mvers)
+          for s in undef:
+              assert s in mvers, f'{s} missing from module __versions'
+              assert s in versions, f'{s} missing from target Module.symvers'
+              assert mvers[s] == versions[s], f'CRC mismatch for {s}: {mvers[s]:#x} != {versions[s]:#x}'
+          print('ALL CRC and vermagic checks PASSED for native insmod')
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: defex-zygote-bypass
+          path: /tmp/defex/defex_zygote_bypass.ko
+          if-no-files-found: error
